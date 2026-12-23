@@ -1,4 +1,4 @@
-name: Bot 2 - Sincronizar Versoes SEO
+name: Robo Atualizar Versao Post
 
 on:
   schedule:
@@ -25,4 +25,5 @@ jobs:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          GOOGLE_INDEXING_CREDENTIALS: ${{ secrets.GOOGLE_INDEXING_CREDENTIALS }}
         run: node atualizador-seo.js
