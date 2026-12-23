@@ -16,6 +16,40 @@ oauth2Client.setCredentials({
 
 const blogger = google.blogger({ version: 'v3', auth: oauth2Client });
 
+async function notificarGoogleIndexing(urlPost) {
+  try {
+    const rawCreds = process.env.GOOGLE_INDEXING_CREDENTIALS || process.env.GOOGLE_CREDENTIALS;
+    if (!rawCreds || !urlPost) return;
+
+    const serviceAccountKey = JSON.parse(rawCreds);
+    const jwtClient = new google.auth.JWT({
+      email: serviceAccountKey.client_email,
+      key: serviceAccountKey.private_key,
+      scopes: ['https://www.googleapis.com/auth/indexing'],
+    });
+
+    const tokenData = await jwtClient.authorize();
+    const accessToken = tokenData?.access_token || jwtClient.credentials?.access_token;
+
+    const res = await axios.post(
+      'https://indexing.googleapis.com/v3/urlNotifications:publish',
+      { url: urlPost, type: 'URL_UPDATED' },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+      }
+    );
+    console.log(`📡 Indexing API OK -> ${urlPost} (${res.status})`);
+  } catch (err) {
+    console.error(
+      `⚠️ Indexing API falhou para ${urlPost}:`,
+      err.response ? err.response.data : err.message
+    );
+  }
+}
+
 function limparNomeJogo(nome) {
   if (!nome) return '';
   return nome
@@ -38,8 +72,8 @@ function obterRecursosDoJogo(jogo) {
 }
 
 function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
-  let vBruta = (versao || '1.0').toString().trim();
-  let vFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
+  const vBruta = (versao || '1.0').toString().trim();
+  const vFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
 
   const nomeLimpo = limparNomeJogo(nomeJogo);
   const tagMod = ehModMenu ? 'MOD MENU' : 'MOD APK';
@@ -76,25 +110,23 @@ async function sincronizarDescricoesSEO() {
       const recursos = obterRecursosDoJogo(jogo);
       const textoCompleto = `${limparNomeJogo(nomeJogo)} ${recursos.join(' ')}`.toLowerCase();
       const ehModMenu = textoCompleto.includes('mod menu') || textoCompleto.includes('menu');
-      
+
       const novaDescricao = gerarDescricaoPesquisaBot(nomeJogo, jogo.versao, recursos, ehModMenu);
-      
-      let vBruta = (jogo.versao || '1.0').toString().trim();
-      let versaoNovaFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
-      // Versão minuscula para o span do tema (ex: v1.3.128)
-      let versaoMinuscula = vBruta.toLowerCase().startsWith('v') ? vBruta.toLowerCase() : 'v' + vBruta.toLowerCase();
+
+      const vBruta = (jogo.versao || '1.0').toString().trim();
+      const versaoNovaFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
+      const versaoMinuscula = vBruta.toLowerCase().startsWith('v') ? vBruta.toLowerCase() : 'v' + vBruta.toLowerCase();
 
       console.log(`\n🔄 Sincronizando dados para: "${idJogo}" (Versão: ${vBruta})`);
 
       try {
         const postAtual = await blogger.posts.get({
           blogId: BLOG_ID,
-          postId: jogo.blogger_post_id
+          postId: jogo.blogger_post_id,
         });
 
         let htmlContent = postAtual.data.content || '';
 
-        // 1. Atualização do HTML (Meta Tag Description)
         const metaTagRegex = /<meta\s+name=["']description["']\s+content=["'].*?["']\s*\/?>/i;
         const novaMetaTag = `<meta name="description" content="${novaDescricao}" />`;
 
@@ -104,7 +136,6 @@ async function sincronizarDescricoesSEO() {
           htmlContent = novaMetaTag + '\n' + htmlContent;
         }
 
-        // 2. Atualização da tag oculta do tema (<span id="rawPostVersion"...>v1.3.128</span>)
         const spanVersaoRegex = /(<span\s+id=["']rawPostVersion["'][^>]*>)(.*?)(<\/span>)/i;
         if (spanVersaoRegex.test(htmlContent)) {
           htmlContent = htmlContent.replace(spanVersaoRegex, `$1${versaoMinuscula}$3`);
@@ -113,8 +144,7 @@ async function sincronizarDescricoesSEO() {
           console.log(`⚠️ Tag rawPostVersion não encontrada no HTML deste post.`);
         }
 
-        // 3. Atualização da Caixinha Lateral de Pesquisa (searchDescription)
-        let descCaixaAtual = postAtual.data.searchDescription || '';
+        const descCaixaAtual = postAtual.data.searchDescription || '';
         let novaDescCaixa = descCaixaAtual;
         const regexVersao = /v\d+(\.\d+)*/gi;
 
@@ -132,27 +162,28 @@ async function sincronizarDescricoesSEO() {
           novaDescCaixa = novaDescCaixa.substring(0, 147) + '...';
         }
 
-        // Atualização completa no Blogger
-        await blogger.posts.update({
+        const atualizado = await blogger.posts.update({
           blogId: BLOG_ID,
           postId: jogo.blogger_post_id,
           requestBody: {
             title: postAtual.data.title,
             content: htmlContent,
             searchDescription: novaDescCaixa,
-            labels: postAtual.data.labels || []
-          }
+            labels: postAtual.data.labels || [],
+          },
         });
 
         console.log(`✅ Post atualizado com sucesso (Meta tag + rawPostVersion + Caixinha)!`);
-
+        if (atualizado.data?.url) {
+          await notificarGoogleIndexing(atualizado.data.url);
+        }
       } catch (errPost) {
         if (errPost.code === 404 || (errPost.message && errPost.message.includes('not found'))) {
           console.warn(`⚠️ Post antigo removido no Blogger. Limpando referência no Firebase...`);
           await axios.patch(`${FIREBASE_BASE_URL}/jogos/${idJogo}.json`, {
             blogger_post_id: null,
             postado_blogger: false,
-            post_url: null
+            post_url: null,
           });
         } else {
           console.error(`❌ Erro no post "${idJogo}":`, errPost.message);
@@ -163,7 +194,6 @@ async function sincronizarDescricoesSEO() {
     }
 
     console.log('\n🎉 Sincronização completa concluída com sucesso!');
-
   } catch (error) {
     console.error('❌ Erro geral no robô:', error.message);
   }
