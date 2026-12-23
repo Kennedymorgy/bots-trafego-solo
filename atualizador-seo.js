@@ -16,12 +16,27 @@ oauth2Client.setCredentials({
 
 const blogger = google.blogger({ version: 'v3', auth: oauth2Client });
 
+function parseServiceAccount(raw) {
+  const parsed = JSON.parse(raw);
+  if (parsed.private_key && typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  return parsed;
+}
+
 async function notificarGoogleIndexing(urlPost) {
   try {
-    const rawCreds = process.env.GOOGLE_INDEXING_CREDENTIALS || process.env.GOOGLE_CREDENTIALS;
-    if (!rawCreds || !urlPost) return;
+    const rawCreds =
+      process.env.GOOGLE_INDEXING_CREDENTIALS ||
+      process.env.GOOGLE_INDEXING ||
+      process.env.GOOGLE_CREDENTIALS;
 
-    const serviceAccountKey = JSON.parse(rawCreds);
+    if (!rawCreds || !urlPost) {
+      console.log('⚠️ Credenciais da Indexing API ausentes; pulando notificação.');
+      return;
+    }
+
+    const serviceAccountKey = parseServiceAccount(rawCreds);
     const jwtClient = new google.auth.JWT({
       email: serviceAccountKey.client_email,
       key: serviceAccountKey.private_key,
@@ -43,10 +58,8 @@ async function notificarGoogleIndexing(urlPost) {
     );
     console.log(`📡 Indexing API OK -> ${urlPost} (${res.status})`);
   } catch (err) {
-    console.error(
-      `⚠️ Indexing API falhou para ${urlPost}:`,
-      err.response ? err.response.data : err.message
-    );
+    const detalhe = err.response?.data?.error?.message || err.response?.data || err.message;
+    console.error(`⚠️ Indexing API falhou para ${urlPost}:`, detalhe);
   }
 }
 
@@ -88,9 +101,15 @@ function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
   return desc;
 }
 
+function normalizarVersaoSpan(texto) {
+  if (!texto) return '';
+  const limpa = texto.toString().trim().toLowerCase();
+  return limpa.startsWith('v') ? limpa : 'v' + limpa;
+}
+
 async function sincronizarDescricoesSEO() {
   try {
-    console.log('📡 Buscando jogos no Firebase para atualizar SEO e versões ocultas...');
+    console.log('📡 Buscando jogos no Firebase para verificar mudanças de versão...');
     const res = await axios.get(`${FIREBASE_BASE_URL}/jogos.json`);
     const jogos = res.data;
 
@@ -98,6 +117,8 @@ async function sincronizarDescricoesSEO() {
       console.log('⚠️ Nenhum jogo encontrado no Firebase.');
       return;
     }
+
+    let atualizados = 0;
 
     for (const idJogo in jogos) {
       const jogo = jogos[idJogo];
@@ -115,9 +136,9 @@ async function sincronizarDescricoesSEO() {
 
       const vBruta = (jogo.versao || '1.0').toString().trim();
       const versaoNovaFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
-      const versaoMinuscula = vBruta.toLowerCase().startsWith('v') ? vBruta.toLowerCase() : 'v' + vBruta.toLowerCase();
+      const versaoMinuscula = normalizarVersaoSpan(vBruta);
 
-      console.log(`\n🔄 Sincronizando dados para: "${idJogo}" (Versão: ${vBruta})`);
+      console.log(`\n🔎 Conferindo "${idJogo}" (Firebase: ${versaoMinuscula})...`);
 
       try {
         const postAtual = await blogger.posts.get({
@@ -127,19 +148,32 @@ async function sincronizarDescricoesSEO() {
 
         let htmlContent = postAtual.data.content || '';
 
-        const metaTagRegex = /<meta\s+name=["']description["']\s+content=["'].*?["']\s*\/?>/i;
-        const novaMetaTag = `<meta name="description" content="${novaDescricao}" />`;
+        const spanVersaoRegex = /(<span\s+id=["']rawPostVersion["'][^>]*>)(.*?)(<\/span>)/i;
+        const matchSpan = htmlContent.match(spanVersaoRegex);
+        const versaoAtualNoPost = matchSpan ? normalizarVersaoSpan(matchSpan[2]) : '';
 
-        if (metaTagRegex.test(htmlContent)) {
+        const metaTagRegex = /<meta\s+name=["']description["']\s+content=["'].*?["']\s*\/?>/i;
+        const temMetaTag = metaTagRegex.test(htmlContent);
+
+        const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
+
+        if (!versaoMudou && temMetaTag) {
+          console.log(`⏭ Sem mudança de versão (${versaoAtualNoPost}). Pulando atualização e indexação.`);
+          continue;
+        }
+
+        console.log(`🚀 Versão alterada (${versaoAtualNoPost || 'vazio'} ➡️ ${versaoMinuscula}). Atualizando post...`);
+
+        const novaMetaTag = `<meta name="description" content="${novaDescricao}" />`;
+        if (temMetaTag) {
           htmlContent = htmlContent.replace(metaTagRegex, novaMetaTag);
         } else {
           htmlContent = novaMetaTag + '\n' + htmlContent;
         }
 
-        const spanVersaoRegex = /(<span\s+id=["']rawPostVersion["'][^>]*>)(.*?)(<\/span>)/i;
-        if (spanVersaoRegex.test(htmlContent)) {
+        if (matchSpan) {
           htmlContent = htmlContent.replace(spanVersaoRegex, `$1${versaoMinuscula}$3`);
-          console.log(`🏷️ Tag oculta rawPostVersion atualizada para: ${versaoMinuscula}`);
+          console.log(`🏷️ rawPostVersion atualizada para: ${versaoMinuscula}`);
         } else {
           console.log(`⚠️ Tag rawPostVersion não encontrada no HTML deste post.`);
         }
@@ -173,9 +207,12 @@ async function sincronizarDescricoesSEO() {
           },
         });
 
+        atualizados++;
         console.log(`✅ Post atualizado com sucesso (Meta tag + rawPostVersion + Caixinha)!`);
-        if (atualizado.data?.url) {
-          await notificarGoogleIndexing(atualizado.data.url);
+
+        const urlReal = atualizado.data?.url || postAtual.data?.url || jogo.post_url;
+        if (urlReal) {
+          await notificarGoogleIndexing(urlReal);
         }
       } catch (errPost) {
         if (errPost.code === 404 || (errPost.message && errPost.message.includes('not found'))) {
@@ -193,7 +230,7 @@ async function sincronizarDescricoesSEO() {
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
 
-    console.log('\n🎉 Sincronização completa concluída com sucesso!');
+    console.log(`\n🎉 Sincronização concluída! Posts atualizados nesta rodada: ${atualizados}`);
   } catch (error) {
     console.error('❌ Erro geral no robô:', error.message);
   }
