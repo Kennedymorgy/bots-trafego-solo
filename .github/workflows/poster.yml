@@ -16,7 +16,7 @@ on:
         description: 'Tamanho / Peso do Jogo (ex: 145 MB)'
         required: false
         type: string
-        default: 'Varia com o dispositivo'
+        default: ''
 
 jobs:
   publicar:
