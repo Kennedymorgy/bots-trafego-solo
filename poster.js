@@ -32,21 +32,37 @@ function limparNomeJogo(nome) {
     .trim();
 }
 
+function parseServiceAccount(raw) {
+  const parsed = JSON.parse(raw);
+  if (parsed.private_key && typeof parsed.private_key === 'string') {
+    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  return parsed;
+}
+
 async function notificarGoogleIndexing(urlPost) {
   try {
-    const credsRaw = process.env.GOOGLE_INDEXING_CREDENTIALS || process.env.GOOGLE_INDEXING;
-    if (!credsRaw) return;
+    if (!urlPost) return;
 
-    const serviceAccountKey = JSON.parse(credsRaw);
-    const jwtClient = new google.auth.JWT(
-      serviceAccountKey.client_email,
-      null,
-      serviceAccountKey.private_key,
-      ['https://www.googleapis.com/auth/indexing'],
-      null
-    );
+    const credsRaw =
+      process.env.GOOGLE_INDEXING_CREDENTIALS ||
+      process.env.GOOGLE_INDEXING ||
+      process.env.GOOGLE_CREDENTIALS;
 
-    await jwtClient.authorize();
+    if (!credsRaw) {
+      console.log('⚠️ Credenciais da Indexing API não configuradas.');
+      return;
+    }
+
+    const serviceAccountKey = parseServiceAccount(credsRaw);
+    const jwtClient = new google.auth.JWT({
+      email: serviceAccountKey.client_email,
+      key: serviceAccountKey.private_key,
+      scopes: ['https://www.googleapis.com/auth/indexing'],
+    });
+
+    const tokenData = await jwtClient.authorize();
+    const accessToken = tokenData?.access_token || jwtClient.credentials?.access_token;
 
     await axios.post(
       'https://indexing.googleapis.com/v3/urlNotifications:publish',
@@ -54,23 +70,24 @@ async function notificarGoogleIndexing(urlPost) {
       {
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${jwtClient.credentials.access_token}`,
+          Authorization: `Bearer ${accessToken}`,
         },
       }
     );
     console.log(`📡 Google Indexing API notificada: ${urlPost}`);
   } catch (err) {
-    console.error(`❌ Erro Google Indexing:`, err.message);
+    const detalhe = err.response?.data?.error?.message || err.response?.data || err.message;
+    console.error('❌ Erro Google Indexing:', detalhe);
   }
 }
 
 function obterRecursosDoJogo(jogo) {
   if (jogo.recursos_mod) {
     if (Array.isArray(jogo.recursos_mod) && jogo.recursos_mod.length > 0) {
-      return jogo.recursos_mod.map(r => String(r).trim()).filter(r => r !== '');
+      return jogo.recursos_mod.map((r) => String(r).trim()).filter((r) => r !== '');
     }
     if (typeof jogo.recursos_mod === 'string' && jogo.recursos_mod.trim() !== '') {
-      return jogo.recursos_mod.split(',').map(r => r.trim()).filter(r => r !== '');
+      return jogo.recursos_mod.split(',').map((r) => r.trim()).filter((r) => r !== '');
     }
   }
   return ['Mod Menu Atualizado', 'Recursos Ilimitados', 'Sem Anúncios'];
@@ -90,14 +107,10 @@ function definirMarcadoresInteligentes(nomeJogo, jogo, recursos) {
   }
 
   const temModMenu = textoCompleto.includes('mod menu') || textoCompleto.includes('menu');
-  if (temModMenu) {
-    marcadores.add('MOD MENU');
-  } else {
-    marcadores.add('MOD APK');
-  }
+  marcadores.add(temModMenu ? 'MOD MENU' : 'MOD APK');
 
-  const eOnline = ['online', 'multiplayer', 'pvp', 'server'].some(k => textoCompleto.includes(k));
-  const eOffline = ['offline', 'sem internet', 'singleplayer'].some(k => textoCompleto.includes(k));
+  const eOnline = ['online', 'multiplayer', 'pvp', 'server'].some((k) => textoCompleto.includes(k));
+  const eOffline = ['offline', 'sem internet', 'singleplayer'].some((k) => textoCompleto.includes(k));
 
   if (eOnline && eOffline) {
     marcadores.add('Online');
@@ -111,18 +124,15 @@ function definirMarcadoresInteligentes(nomeJogo, jogo, recursos) {
   return Array.from(marcadores);
 }
 
-// TÍTULO COMPLETO (EXIBIDO NO TOPO DO POST)
 function gerarTituloInteligente(nomeJogo, recursos, ehModMenu) {
   const nomeLimpo = limparNomeJogo(nomeJogo);
   const tagMod = ehModMenu ? 'MOD MENU' : 'MOD APK';
   const funcoesTitulo = recursos.slice(0, 10).join(' / ');
-
-  const tituloCru = `${nomeLimpo} ${tagMod} (${funcoesTitulo})`;
-  return tituloCru.replace(/\s+/g, ' ').trim();
+  return `${nomeLimpo} ${tagMod} (${funcoesTitulo})`.replace(/\s+/g, ' ').trim();
 }
 
 function gerarModTagsHTML(recursos) {
-  return recursos.map(rec => `  <span class="mod-feature-tag">${rec}</span>`).join('\n');
+  return recursos.map((rec) => `  <span class="mod-feature-tag">${rec}</span>`).join('\n');
 }
 
 function gerarScreenshotsHTML(screenshots) {
@@ -130,10 +140,9 @@ function gerarScreenshotsHTML(screenshots) {
   return screenshots.map((screen, idx) => `  <img src="${screen}" alt="Gameplay ${idx + 1}" />`).join('\n');
 }
 
-// DESCRIÇÃO DE PESQUISA COM VERSÃO DINÂMICA (ATÉ 150 CARACTERES)
 function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
-  let vBruta = (versao || '1.0').toString().trim();
-  let vFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
+  const vBruta = (versao || '1.0').toString().trim();
+  const vFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
 
   const nomeLimpo = limparNomeJogo(nomeJogo);
   const tagMod = ehModMenu ? 'MOD MENU' : 'MOD APK';
@@ -151,10 +160,17 @@ function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
 function interpretarRecursoParaSEO(recurso, nomeJogo) {
   const recLower = recurso.toLowerCase();
   const jogoLower = nomeJogo.toLowerCase();
+  const eCorrida = ['nfs', 'need for speed', 'fr legends', 'asphalt', 'real racing', 'carro', 'corrida'].some((k) =>
+    jogoLower.includes(k)
+  );
 
-  const eCorrida = ['nfs', 'need for speed', 'fr legends', 'asphalt', 'real racing', 'carro', 'corrida'].some(k => jogoLower.includes(k));
-
-  if (recLower.includes('dinheiro') || recLower.includes('ouro') || recLower.includes('coins') || recLower.includes('grana') || recLower.includes('gemas')) {
+  if (
+    recLower.includes('dinheiro') ||
+    recLower.includes('ouro') ||
+    recLower.includes('coins') ||
+    recLower.includes('grana') ||
+    recLower.includes('gemas')
+  ) {
     if (eCorrida) {
       return `Garanta recursos financeiros ilimitados para comprar carros potentes, fazer tunagem completa e adquirir qualquer peça na oficina do ${nomeJogo} sem se preocupar com o preço.`;
     }
@@ -200,10 +216,12 @@ function gerarConteudoSEOBot(nomeJogo, peso, recursos, ehModMenu) {
   const nomeLimpo = limparNomeJogo(nomeJogo);
   const tipoModStr = ehModMenu ? 'Mod Menu' : 'Mod APK';
 
-  const listaRecursosFormatada = recursos.map(rec => {
-    const explicacao = interpretarRecursoParaSEO(rec, nomeLimpo);
-    return `<li><strong>${rec}:</strong> ${explicacao}</li>`;
-  }).join('\n');
+  const listaRecursosFormatada = recursos
+    .map((rec) => {
+      const explicacao = interpretarRecursoParaSEO(rec, nomeLimpo);
+      return `<li><strong>${rec}:</strong> ${explicacao}</li>`;
+    })
+    .join('\n');
 
   return `<div class="seo-content-box">
 
@@ -251,7 +269,6 @@ async function construirHTMLPost(jogo, idJogo, recursos, descricaoPesquisa) {
 
   const labelsTemp = definirMarcadoresInteligentes(nomeJogo, jogo, recursos);
   const ehModMenu = labelsTemp.includes('MOD MENU');
-
   const blocoSEO = gerarConteudoSEOBot(nomeLimpo, peso, recursos, ehModMenu);
 
   return `<meta name="description" content="${descricaoPesquisa}" />
@@ -297,7 +314,7 @@ async function executarPostagem() {
       const updateData = {};
 
       if (INPUT_FUNCOES_MOD) {
-        updateData.recursos_mod = INPUT_FUNCOES_MOD.split(',').map(f => f.trim()).filter(f => f.length > 0);
+        updateData.recursos_mod = INPUT_FUNCOES_MOD.split(',').map((f) => f.trim()).filter((f) => f.length > 0);
       }
       if (INPUT_PESO_MB) {
         updateData.peso = INPUT_PESO_MB;
@@ -319,7 +336,7 @@ async function executarPostagem() {
     }
 
     for (const idJogo in jogos) {
-      let jogo = jogos[idJogo];
+      const jogo = jogos[idJogo];
 
       if (INPUT_ID_JOGO && idJogo !== INPUT_ID_JOGO) {
         continue;
@@ -333,23 +350,27 @@ async function executarPostagem() {
       const nomeJogo = jogo.nome || idJogo.replace(/-/g, ' ');
       console.log(`\n🤖 Processando postagem para: "${idJogo}"...`);
 
-      if (jogo.post_url && /_[0-9]{5,}\.html/i.test(jogo.post_url)) {
+      let bloggerPostId = jogo.blogger_post_id || null;
+      let postUrlAntiga = jogo.post_url || null;
+
+      if (postUrlAntiga && /_[0-9]{5,}\.html/i.test(postUrlAntiga)) {
         console.log(`🧹 URL antiga com números detectada. Removendo...`);
-        if (jogo.blogger_post_id) {
+        if (bloggerPostId) {
           try {
-            await blogger.posts.delete({ blogId: BLOG_ID, postId: jogo.blogger_post_id });
-          } catch (eClean) {}
+            await blogger.posts.delete({ blogId: BLOG_ID, postId: bloggerPostId });
+          } catch (eClean) {
+            console.warn('⚠️ Falha ao apagar post antigo:', eClean.message);
+          }
         }
-        jogo.blogger_post_id = null;
-        jogo.post_url = null;
+        bloggerPostId = null;
+        postUrlAntiga = null;
       }
 
       const recursos = obterRecursosDoJogo(jogo);
       const labels = definirMarcadoresInteligentes(nomeJogo, jogo, recursos);
       const ehModMenu = labels.includes('MOD MENU');
-      
+
       const tituloCompleto = gerarTituloInteligente(nomeJogo, recursos, ehModMenu);
-      
       const slugFirebaseLimpo = idJogo.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
       const tagSlug = ehModMenu ? 'mod-menu' : 'mod-apk';
       const tituloParaURLCurta = `${slugFirebaseLimpo}-${tagSlug}`;
@@ -360,29 +381,28 @@ async function executarPostagem() {
       try {
         let response;
 
-        if (jogo.blogger_post_id) {
-          console.log(`🔄 Atualizando post existente no Blogger (ID: ${jogo.blogger_post_id})...`);
+        if (bloggerPostId) {
+          console.log(`🔄 Atualizando post existente no Blogger (ID: ${bloggerPostId})...`);
           response = await blogger.posts.update({
             blogId: BLOG_ID,
-            postId: jogo.blogger_post_id,
+            postId: bloggerPostId,
             requestBody: {
               title: tituloCompleto,
               content: htmlPost,
-              labels: labels,
-              searchDescription: descricaoPesquisa
-            }
+              labels,
+              searchDescription: descricaoPesquisa,
+            },
           });
         } else {
           console.log(`🆕 Criando post com título curto para travar a URL curta e limpa...`);
-          
           response = await blogger.posts.insert({
             blogId: BLOG_ID,
             requestBody: {
               title: tituloParaURLCurta,
               content: htmlPost,
-              labels: labels,
-              searchDescription: descricaoPesquisa
-            }
+              labels,
+              searchDescription: descricaoPesquisa,
+            },
           });
 
           const postIdCriado = response.data.id;
@@ -393,9 +413,9 @@ async function executarPostagem() {
             requestBody: {
               title: tituloCompleto,
               content: htmlPost,
-              labels: labels,
-              searchDescription: descricaoPesquisa
-            }
+              labels,
+              searchDescription: descricaoPesquisa,
+            },
           });
         }
 
@@ -410,18 +430,16 @@ async function executarPostagem() {
         await axios.patch(`${FIREBASE_BASE_URL}/jogos/${idJogo}.json`, {
           postado_blogger: true,
           blogger_post_id: response.data.id,
-          post_url: urlPublicada
+          post_url: urlPublicada,
         });
 
         console.log(`✅ Sincronizado no Firebase.`);
-
       } catch (errBlogger) {
         if (errBlogger.response && errBlogger.response.status === 429) {
-          console.error(`⚠ Cota da API do Blogger atingida (429). Interrompendo.`);
+          console.error(`⚠️ Cota da API do Blogger atingida (429). Interrompendo.`);
           break;
-        } else {
-          console.error(`❌ Erro ao postar "${idJogo}":`, errBlogger.message);
         }
+        console.error(`❌ Erro ao postar "${idJogo}":`, errBlogger.response?.data || errBlogger.message);
       }
 
       console.log('⏳ Aguardando 5 segundos...');
@@ -429,7 +447,6 @@ async function executarPostagem() {
     }
 
     console.log('\n🎉 Processo finalizado com sucesso!');
-
   } catch (error) {
     console.error('❌ Erro geral no robô:', error.response ? error.response.data : error.message);
     process.exit(1);
