@@ -16,7 +16,30 @@ oauth2Client.setCredentials({
 
 const blogger = google.blogger({ version: 'v3', auth: oauth2Client });
 
-function parseServiceAccount(raw) {
+function ehUrlDePostReal(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    const pathname = parsed.pathname.toLowerCase();
+    const ehRaizOuBusca =
+      pathname === '/' ||
+      pathname === '' ||
+      pathname.startsWith('/search') ||
+      pathname.startsWith('/p/');
+    return !ehRaizOuBusca && pathname.endsWith('.html');
+  } catch {
+    return false;
+  }
+}
+
+function obterCredenciaisIndexing() {
+  const raw =
+    process.env.GOOGLE_INDEXING_CREDENTIALS ||
+    process.env.GOOGLE_INDEXING ||
+    process.env.GOOGLE_CREDENTIALS;
+
+  if (!raw) return null;
+
   const parsed = JSON.parse(raw);
   if (parsed.private_key && typeof parsed.private_key === 'string') {
     parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
@@ -26,17 +49,17 @@ function parseServiceAccount(raw) {
 
 async function notificarGoogleIndexing(urlPost) {
   try {
-    const rawCreds =
-      process.env.GOOGLE_INDEXING_CREDENTIALS ||
-      process.env.GOOGLE_INDEXING ||
-      process.env.GOOGLE_CREDENTIALS;
-
-    if (!rawCreds || !urlPost) {
-      console.log('⚠️ Credenciais da Indexing API ausentes; pulando notificação.');
+    if (!ehUrlDePostReal(urlPost)) {
+      console.warn(`⚠️ URL ignorada por não ser post individual: ${urlPost || '(vazia)'}`);
       return;
     }
 
-    const serviceAccountKey = parseServiceAccount(rawCreds);
+    const serviceAccountKey = obterCredenciaisIndexing();
+    if (!serviceAccountKey) {
+      console.warn('⚠️ Credenciais da Google Indexing API não encontradas no ambiente.');
+      return;
+    }
+
     const jwtClient = new google.auth.JWT({
       email: serviceAccountKey.client_email,
       key: serviceAccountKey.private_key,
@@ -56,10 +79,11 @@ async function notificarGoogleIndexing(urlPost) {
         },
       }
     );
-    console.log(`📡 Indexing API OK -> ${urlPost} (${res.status})`);
+
+    console.log(`📡 Google Indexing API notificada: ${urlPost} (status ${res.status})`);
   } catch (err) {
     const detalhe = err.response?.data?.error?.message || err.response?.data || err.message;
-    console.error(`⚠️ Indexing API falhou para ${urlPost}:`, detalhe);
+    console.error(`❌ Erro Google Indexing para ${urlPost}:`, detalhe);
   }
 }
 
@@ -122,23 +146,17 @@ async function sincronizarDescricoesSEO() {
 
     for (const idJogo in jogos) {
       const jogo = jogos[idJogo];
-
-      if (!jogo.blogger_post_id) {
-        continue;
-      }
+      if (!jogo.blogger_post_id) continue;
 
       const nomeJogo = jogo.nome || idJogo.replace(/-/g, ' ');
       const recursos = obterRecursosDoJogo(jogo);
       const textoCompleto = `${limparNomeJogo(nomeJogo)} ${recursos.join(' ')}`.toLowerCase();
       const ehModMenu = textoCompleto.includes('mod menu') || textoCompleto.includes('menu');
-
       const novaDescricao = gerarDescricaoPesquisaBot(nomeJogo, jogo.versao, recursos, ehModMenu);
 
       const vBruta = (jogo.versao || '1.0').toString().trim();
       const versaoNovaFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
       const versaoMinuscula = normalizarVersaoSpan(vBruta);
-
-      console.log(`\n🔎 Conferindo "${idJogo}" (Firebase: ${versaoMinuscula})...`);
 
       try {
         const postAtual = await blogger.posts.get({
@@ -147,35 +165,28 @@ async function sincronizarDescricoesSEO() {
         });
 
         let htmlContent = postAtual.data.content || '';
-
         const spanVersaoRegex = /(<span\s+id=["']rawPostVersion["'][^>]*>)(.*?)(<\/span>)/i;
         const matchSpan = htmlContent.match(spanVersaoRegex);
         const versaoAtualNoPost = matchSpan ? normalizarVersaoSpan(matchSpan[2]) : '';
 
         const metaTagRegex = /<meta\s+name=["']description["']\s+content=["'].*?["']\s*\/?>/i;
         const temMetaTag = metaTagRegex.test(htmlContent);
-
         const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
 
         if (!versaoMudou && temMetaTag) {
-          console.log(`⏭ Sem mudança de versão (${versaoAtualNoPost}). Pulando atualização e indexação.`);
+          console.log(`⏭ Sem mudança de versão em "${idJogo}" (${versaoAtualNoPost}).`);
           continue;
         }
 
-        console.log(`🚀 Versão alterada (${versaoAtualNoPost || 'vazio'} ➡️ ${versaoMinuscula}). Atualizando post...`);
+        console.log(`\n🔄 Atualizando "${idJogo}" (${versaoAtualNoPost || 'vazio'} ➡️ ${versaoMinuscula})...`);
 
         const novaMetaTag = `<meta name="description" content="${novaDescricao}" />`;
-        if (temMetaTag) {
-          htmlContent = htmlContent.replace(metaTagRegex, novaMetaTag);
-        } else {
-          htmlContent = novaMetaTag + '\n' + htmlContent;
-        }
+        htmlContent = temMetaTag
+          ? htmlContent.replace(metaTagRegex, novaMetaTag)
+          : `${novaMetaTag}\n${htmlContent}`;
 
         if (matchSpan) {
           htmlContent = htmlContent.replace(spanVersaoRegex, `$1${versaoMinuscula}$3`);
-          console.log(`🏷️ rawPostVersion atualizada para: ${versaoMinuscula}`);
-        } else {
-          console.log(`⚠️ Tag rawPostVersion não encontrada no HTML deste post.`);
         }
 
         const descCaixaAtual = postAtual.data.searchDescription || '';
@@ -183,11 +194,9 @@ async function sincronizarDescricoesSEO() {
         const regexVersao = /v\d+(\.\d+)*/gi;
 
         if (descCaixaAtual) {
-          if (regexVersao.test(descCaixaAtual)) {
-            novaDescCaixa = descCaixaAtual.replace(regexVersao, versaoNovaFormatada);
-          } else {
-            novaDescCaixa = `${descCaixaAtual.trim()} ${versaoNovaFormatada}`;
-          }
+          novaDescCaixa = regexVersao.test(descCaixaAtual)
+            ? descCaixaAtual.replace(regexVersao, versaoNovaFormatada)
+            : `${descCaixaAtual.trim()} ${versaoNovaFormatada}`;
         } else {
           novaDescCaixa = novaDescricao;
         }
@@ -207,16 +216,20 @@ async function sincronizarDescricoesSEO() {
           },
         });
 
+        const urlRealDoPost = atualizado.data?.url || postAtual.data?.url || jogo.post_url;
         atualizados++;
-        console.log(`✅ Post atualizado com sucesso (Meta tag + rawPostVersion + Caixinha)!`);
 
-        const urlReal = atualizado.data?.url || postAtual.data?.url || jogo.post_url;
-        if (urlReal) {
-          await notificarGoogleIndexing(urlReal);
+        console.log(`✅ Post atualizado: ${urlRealDoPost || jogo.blogger_post_id}`);
+        await notificarGoogleIndexing(urlRealDoPost);
+
+        if (urlRealDoPost && jogo.post_url !== urlRealDoPost) {
+          await axios.patch(`${FIREBASE_BASE_URL}/jogos/${idJogo}.json`, {
+            post_url: urlRealDoPost,
+          });
         }
       } catch (errPost) {
         if (errPost.code === 404 || (errPost.message && errPost.message.includes('not found'))) {
-          console.warn(`⚠️ Post antigo removido no Blogger. Limpando referência no Firebase...`);
+          console.warn(`⚠️ Post antigo removido no Blogger (${idJogo}). Limpando Firebase...`);
           await axios.patch(`${FIREBASE_BASE_URL}/jogos/${idJogo}.json`, {
             blogger_post_id: null,
             postado_blogger: false,
@@ -230,7 +243,7 @@ async function sincronizarDescricoesSEO() {
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
 
-    console.log(`\n🎉 Sincronização concluída! Posts atualizados nesta rodada: ${atualizados}`);
+    console.log(`\n🎉 Finalizado! Posts atualizados e enviados para indexação: ${atualizados}`);
   } catch (error) {
     console.error('❌ Erro geral no robô:', error.message);
   }
