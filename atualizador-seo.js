@@ -3,6 +3,7 @@ import { google } from 'googleapis';
 
 const BLOG_ID = '2435792559888581201';
 const FIREBASE_BASE_URL = 'https://meublog-apks-default-rtdb.firebaseio.com';
+const FORCAR_INDEXACAO = String(process.env.FORCAR_INDEXACAO || '').toLowerCase() === 'true';
 
 const oauth2Client = new google.auth.OAuth2(
   process.env.CLIENT_ID,
@@ -53,9 +54,12 @@ function obterCredenciaisIndexing() {
 
   if (!raw) return null;
 
-  const parsed = JSON.parse(raw);
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (parsed.private_key && typeof parsed.private_key === 'string') {
     parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  }
+  if (!parsed.client_email || !parsed.private_key) {
+    throw new Error('JSON da Service Account sem client_email ou private_key.');
   }
   return parsed;
 }
@@ -65,13 +69,13 @@ async function notificarGoogleIndexing(urlPost) {
     const urlCanonica = normalizarUrlCanonica(urlPost);
     if (!ehUrlDePostReal(urlCanonica)) {
       console.warn(`⚠️ URL ignorada por não ser post individual: ${urlPost || '(vazia)'}`);
-      return;
+      return false;
     }
 
     const serviceAccountKey = obterCredenciaisIndexing();
     if (!serviceAccountKey) {
       console.warn('⚠️ Credenciais da Google Indexing API não encontradas no ambiente.');
-      return;
+      return false;
     }
 
     const jwtClient = new google.auth.JWT({
@@ -82,6 +86,10 @@ async function notificarGoogleIndexing(urlPost) {
 
     const tokenData = await jwtClient.authorize();
     const accessToken = tokenData?.access_token || jwtClient.credentials?.access_token;
+    if (!accessToken) {
+      console.error('❌ Não foi possível obter accessToken da Service Account.');
+      return false;
+    }
 
     const res = await axios.post(
       'https://indexing.googleapis.com/v3/urlNotifications:publish',
@@ -91,13 +99,17 @@ async function notificarGoogleIndexing(urlPost) {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
         },
+        timeout: 20000,
       }
     );
 
+    const ok = res.status >= 200 && res.status < 300;
     console.log(`📡 Google Indexing API notificada: ${urlCanonica} (status ${res.status})`);
+    return ok;
   } catch (err) {
     const detalhe = err.response?.data?.error?.message || err.response?.data || err.message;
     console.error(`❌ Erro Google Indexing para ${urlPost}:`, detalhe);
+    return false;
   }
 }
 
@@ -169,7 +181,11 @@ function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
 async function sincronizarDescricoesSEO() {
   try {
     console.log('📡 Buscando jogos no Firebase para verificar mudanças de versão...');
-    const res = await axios.get(`${FIREBASE_BASE_URL}/jogos.json`);
+    if (FORCAR_INDEXACAO) {
+      console.log('⚡ FORCAR_INDEXACAO=true ativo: posts sem mudança também serão enviados à Indexing API.');
+    }
+
+    const res = await axios.get(`${FIREBASE_BASE_URL}/jogos.json`, { timeout: 20000 });
     const jogos = res.data;
 
     if (!jogos) {
@@ -178,10 +194,11 @@ async function sincronizarDescricoesSEO() {
     }
 
     let atualizados = 0;
+    let indexados = 0;
 
     for (const idJogo in jogos) {
       const jogo = jogos[idJogo];
-      if (!jogo.blogger_post_id) continue;
+      if (!jogo || !jogo.blogger_post_id) continue;
 
       const nomeJogo = jogo.nome || idJogo.replace(/-/g, ' ');
       const recursos = obterRecursosDoJogo(jogo);
@@ -217,8 +234,16 @@ async function sincronizarDescricoesSEO() {
 
         const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
 
+        const urlCandidata = normalizarUrlCanonica(
+          postAtual.data?.url || jogo.post_url
+        );
+
         if (!versaoMudou) {
           console.log(`⏭ Sem mudança de versão em "${idJogo}" (${versaoAtualNoPost}).`);
+          if (FORCAR_INDEXACAO && ehUrlDePostReal(urlCandidata)) {
+            const ok = await notificarGoogleIndexing(urlCandidata);
+            if (ok) indexados++;
+          }
           continue;
         }
 
@@ -268,7 +293,8 @@ async function sincronizarDescricoesSEO() {
         atualizados++;
 
         console.log(`✅ Post atualizado: ${novoTituloPost} | ${urlRealDoPost || jogo.blogger_post_id}`);
-        await notificarGoogleIndexing(urlRealDoPost);
+        const okIndex = await notificarGoogleIndexing(urlRealDoPost);
+        if (okIndex) indexados++;
 
         if (urlRealDoPost && jogo.post_url !== urlRealDoPost) {
           await axios.patch(`${FIREBASE_BASE_URL}/jogos/${idJogo}.json`, {
@@ -291,7 +317,7 @@ async function sincronizarDescricoesSEO() {
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
 
-    console.log(`\n🎉 Finalizado! Posts atualizados e enviados para indexação: ${atualizados}`);
+    console.log(`\n🎉 Finalizado! Atualizados: ${atualizados} | Indexados (API 2xx): ${indexados}`);
   } catch (error) {
     console.error('❌ Erro geral no robô:', error.message);
   }
