@@ -130,25 +130,17 @@ function normalizarVersaoSpan(texto) {
 }
 
 function formatarTituloComVersao(tituloAtual, versaoMinuscula, ehModMenu) {
-  let base = (tituloAtual || '')
+  const base = (tituloAtual || '')
     .replace(/^(sobre\s+(o|a|os|as)|about)\s+/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 
   if (!versaoMinuscula) return base;
 
-  const verSemV = versaoMinuscula.replace(/^v/i, '');
-  const escaped = verSemV.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const jaTemVersaoExata = new RegExp(`(?:^|\\s)v?${escaped}(?:\\s|$)`, 'i').test(base);
-
-  if (jaTemVersaoExata) return base;
-
-  // Substitui versão antiga se existir (ex.: v56.29.2 -> v56.36.4)
   if (/\bv?\d+(?:\.\d+){1,4}\b/i.test(base)) {
     return base.replace(/\bv?\d+(?:\.\d+){1,4}\b/i, versaoMinuscula);
   }
 
-  // Insere antes de MOD MENU / MOD APK (estilo Modyolo)
   if (/\b(MOD\s*MENU|MOD\s*APK)\b/i.test(base)) {
     return base.replace(/\b(MOD\s*MENU|MOD\s*APK)\b/i, `${versaoMinuscula} $1`);
   }
@@ -197,9 +189,14 @@ async function sincronizarDescricoesSEO() {
       const ehModMenu = textoCompleto.includes('mod menu') || textoCompleto.includes('menu');
       const novaDescricao = gerarDescricaoPesquisaBot(nomeJogo, jogo.versao, recursos, ehModMenu);
 
-      const vBruta = (jogo.versao || '1.0').toString().trim();
-      const versaoNovaFormatada = vBruta.toLowerCase().startsWith('v') ? 'V' + vBruta.substring(1) : 'V' + vBruta;
+      const vBruta = (jogo.versao || '').toString().trim();
       const versaoMinuscula = normalizarVersaoSpan(vBruta);
+      if (!versaoMinuscula) {
+        console.log(`⏭ Sem versão válida no Firebase para "${idJogo}".`);
+        continue;
+      }
+
+      const versaoNovaFormatada = 'V' + versaoMinuscula.substring(1);
 
       try {
         const postAtual = await blogger.posts.get({
@@ -219,10 +216,9 @@ async function sincronizarDescricoesSEO() {
         const temMetaTag = metaTagRegex.test(htmlContent);
 
         const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
-        const tituloMudou = novoTituloPost !== tituloAtual;
 
-        if (!versaoMudou && !tituloMudou && temMetaTag) {
-          console.log(`⏭ Sem mudança em "${idJogo}" (${versaoAtualNoPost}).`);
+        if (!versaoMudou) {
+          console.log(`⏭ Sem mudança de versão em "${idJogo}" (${versaoAtualNoPost}).`);
           continue;
         }
 
