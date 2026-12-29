@@ -16,10 +16,23 @@ oauth2Client.setCredentials({
 
 const blogger = google.blogger({ version: 'v3', auth: oauth2Client });
 
-function ehUrlDePostReal(url) {
-  if (!url || typeof url !== 'string') return false;
+function normalizarUrlCanonica(url) {
+  if (!url || typeof url !== 'string') return '';
   try {
     const parsed = new URL(url.trim());
+    ['m', 'v', 'ver', 'version', 'fbclid', 'gclid'].forEach((k) => parsed.searchParams.delete(k));
+    parsed.hash = '';
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return url.split('?')[0].split('#')[0].trim();
+  }
+}
+
+function ehUrlDePostReal(url) {
+  const canonica = normalizarUrlCanonica(url);
+  if (!canonica) return false;
+  try {
+    const parsed = new URL(canonica);
     const pathname = parsed.pathname.toLowerCase();
     const ehRaizOuBusca =
       pathname === '/' ||
@@ -49,7 +62,8 @@ function obterCredenciaisIndexing() {
 
 async function notificarGoogleIndexing(urlPost) {
   try {
-    if (!ehUrlDePostReal(urlPost)) {
+    const urlCanonica = normalizarUrlCanonica(urlPost);
+    if (!ehUrlDePostReal(urlCanonica)) {
       console.warn(`⚠️ URL ignorada por não ser post individual: ${urlPost || '(vazia)'}`);
       return;
     }
@@ -71,7 +85,7 @@ async function notificarGoogleIndexing(urlPost) {
 
     const res = await axios.post(
       'https://indexing.googleapis.com/v3/urlNotifications:publish',
-      { url: urlPost, type: 'URL_UPDATED' },
+      { url: urlCanonica, type: 'URL_UPDATED' },
       {
         headers: {
           'Content-Type': 'application/json',
@@ -80,7 +94,7 @@ async function notificarGoogleIndexing(urlPost) {
       }
     );
 
-    console.log(`📡 Google Indexing API notificada: ${urlPost} (status ${res.status})`);
+    console.log(`📡 Google Indexing API notificada: ${urlCanonica} (status ${res.status})`);
   } catch (err) {
     const detalhe = err.response?.data?.error?.message || err.response?.data || err.message;
     console.error(`❌ Erro Google Indexing para ${urlPost}:`, detalhe);
@@ -91,6 +105,7 @@ function limparNomeJogo(nome) {
   if (!nome) return '';
   return nome
     .toString()
+    .replace(/^(sobre\s+(o|a|os|as)|about)\s+/i, '')
     .replace(/MOD\s*(APK|MENU)?/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -99,13 +114,47 @@ function limparNomeJogo(nome) {
 function obterRecursosDoJogo(jogo) {
   if (jogo.recursos_mod) {
     if (Array.isArray(jogo.recursos_mod) && jogo.recursos_mod.length > 0) {
-      return jogo.recursos_mod.map(r => String(r).trim()).filter(r => r !== '');
+      return jogo.recursos_mod.map((r) => String(r).trim()).filter((r) => r !== '');
     }
     if (typeof jogo.recursos_mod === 'string' && jogo.recursos_mod.trim() !== '') {
-      return jogo.recursos_mod.split(',').map(r => r.trim()).filter(r => r !== '');
+      return jogo.recursos_mod.split(',').map((r) => r.trim()).filter((r) => r !== '');
     }
   }
   return ['Mod Menu Atualizado', 'Recursos Ilimitados', 'Sem Anúncios'];
+}
+
+function normalizarVersaoSpan(texto) {
+  if (!texto) return '';
+  const limpa = texto.toString().trim().toLowerCase();
+  return limpa.startsWith('v') ? limpa : 'v' + limpa;
+}
+
+function formatarTituloComVersao(tituloAtual, versaoMinuscula, ehModMenu) {
+  let base = (tituloAtual || '')
+    .replace(/^(sobre\s+(o|a|os|as)|about)\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!versaoMinuscula) return base;
+
+  const verSemV = versaoMinuscula.replace(/^v/i, '');
+  const escaped = verSemV.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const jaTemVersaoExata = new RegExp(`(?:^|\\s)v?${escaped}(?:\\s|$)`, 'i').test(base);
+
+  if (jaTemVersaoExata) return base;
+
+  // Substitui versão antiga se existir (ex.: v56.29.2 -> v56.36.4)
+  if (/\bv?\d+(?:\.\d+){1,4}\b/i.test(base)) {
+    return base.replace(/\bv?\d+(?:\.\d+){1,4}\b/i, versaoMinuscula);
+  }
+
+  // Insere antes de MOD MENU / MOD APK (estilo Modyolo)
+  if (/\b(MOD\s*MENU|MOD\s*APK)\b/i.test(base)) {
+    return base.replace(/\b(MOD\s*MENU|MOD\s*APK)\b/i, `${versaoMinuscula} $1`);
+  }
+
+  const tag = ehModMenu ? 'MOD MENU' : 'MOD APK';
+  return `${base} ${versaoMinuscula} ${tag}`.replace(/\s+/g, ' ').trim();
 }
 
 function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
@@ -123,12 +172,6 @@ function gerarDescricaoPesquisaBot(nomeJogo, versao, recursos, ehModMenu) {
     desc = desc.substring(0, 147) + '...';
   }
   return desc;
-}
-
-function normalizarVersaoSpan(texto) {
-  if (!texto) return '';
-  const limpa = texto.toString().trim().toLowerCase();
-  return limpa.startsWith('v') ? limpa : 'v' + limpa;
 }
 
 async function sincronizarDescricoesSEO() {
@@ -165,16 +208,21 @@ async function sincronizarDescricoesSEO() {
         });
 
         let htmlContent = postAtual.data.content || '';
+        const tituloAtual = postAtual.data.title || nomeJogo;
+        const novoTituloPost = formatarTituloComVersao(tituloAtual, versaoMinuscula, ehModMenu);
+
         const spanVersaoRegex = /(<span\s+id=["']rawPostVersion["'][^>]*>)(.*?)(<\/span>)/i;
         const matchSpan = htmlContent.match(spanVersaoRegex);
         const versaoAtualNoPost = matchSpan ? normalizarVersaoSpan(matchSpan[2]) : '';
 
         const metaTagRegex = /<meta\s+name=["']description["']\s+content=["'].*?["']\s*\/?>/i;
         const temMetaTag = metaTagRegex.test(htmlContent);
-        const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
 
-        if (!versaoMudou && temMetaTag) {
-          console.log(`⏭ Sem mudança de versão em "${idJogo}" (${versaoAtualNoPost}).`);
+        const versaoMudou = versaoAtualNoPost !== versaoMinuscula;
+        const tituloMudou = novoTituloPost !== tituloAtual;
+
+        if (!versaoMudou && !tituloMudou && temMetaTag) {
+          console.log(`⏭ Sem mudança em "${idJogo}" (${versaoAtualNoPost}).`);
           continue;
         }
 
@@ -187,6 +235,8 @@ async function sincronizarDescricoesSEO() {
 
         if (matchSpan) {
           htmlContent = htmlContent.replace(spanVersaoRegex, `$1${versaoMinuscula}$3`);
+        } else {
+          htmlContent = `<span id="rawPostVersion" class="cyanPostVersionDisplay" style="display:none;">${versaoMinuscula}</span>\n${htmlContent}`;
         }
 
         const descCaixaAtual = postAtual.data.searchDescription || '';
@@ -209,17 +259,19 @@ async function sincronizarDescricoesSEO() {
           blogId: BLOG_ID,
           postId: jogo.blogger_post_id,
           requestBody: {
-            title: postAtual.data.title,
+            title: novoTituloPost,
             content: htmlContent,
             searchDescription: novaDescCaixa,
             labels: postAtual.data.labels || [],
           },
         });
 
-        const urlRealDoPost = atualizado.data?.url || postAtual.data?.url || jogo.post_url;
+        const urlRealDoPost = normalizarUrlCanonica(
+          atualizado.data?.url || postAtual.data?.url || jogo.post_url
+        );
         atualizados++;
 
-        console.log(`✅ Post atualizado: ${urlRealDoPost || jogo.blogger_post_id}`);
+        console.log(`✅ Post atualizado: ${novoTituloPost} | ${urlRealDoPost || jogo.blogger_post_id}`);
         await notificarGoogleIndexing(urlRealDoPost);
 
         if (urlRealDoPost && jogo.post_url !== urlRealDoPost) {
@@ -240,7 +292,7 @@ async function sincronizarDescricoesSEO() {
         }
       }
 
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      await new Promise((resolve) => setTimeout(resolve, 2000));
     }
 
     console.log(`\n🎉 Finalizado! Posts atualizados e enviados para indexação: ${atualizados}`);
